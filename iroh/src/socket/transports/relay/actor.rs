@@ -1866,6 +1866,74 @@ mod tests {
         assert!(keep_running, "backoff should complete normally");
     }
 
+    /// A relay reconnect cancels the old actor and starts a replacement for the same URL.
+    /// If the old actor was waiting out a dial backoff, it must exit without publishing a
+    /// status: the home relay watch only guards by URL, so a late `Connecting` write would
+    /// hide the replacement's live connection until something else republished it.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_cancelled_actor_in_backoff_keeps_replacement_status() {
+        use super::{HomeRelayWatch, RelayConnectionState};
+        use crate::endpoint::RelayStatus;
+
+        tokio::time::pause();
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let my_relay = HomeRelayWatch::default();
+        my_relay.set(url.clone(), RelayConnectionState::Connecting);
+        let stop_token = CancellationToken::new();
+        let (_prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
+        let (_inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (recv_datagram_tx, _recv_datagram_rx) = mpsc::channel(16);
+        let opts = ActiveRelayActorOptions {
+            url: url.clone(),
+            prio_inbox_: prio_inbox_rx,
+            inbox: inbox_rx,
+            relay_datagrams_send: send_datagram_rx,
+            relay_datagrams_recv: recv_datagram_tx,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[1u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+            },
+            stop_token: stop_token.clone(),
+            metrics: Default::default(),
+            my_relay: my_relay.clone(),
+        };
+        let actor = tokio::spawn(ActiveRelayActor::new(opts).run());
+
+        // The dial to an unresolvable relay fails and the actor enters its backoff.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while my_relay
+                .get()
+                .and_then(|status| status.last_error().map(|_| ()))
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("dial failure was not published");
+
+        // Reconnect: cancel the old actor, then the replacement publishes its connection.
+        stop_token.cancel();
+        my_relay.set_status(&url, RelayConnectionState::Connected);
+
+        tokio::time::timeout(Duration::from_secs(1), actor)
+            .await
+            .expect("cancelled actor kept waiting out its backoff")
+            .expect("actor task panicked");
+        assert_eq!(
+            my_relay.get(),
+            Some(RelayStatus::new(url, RelayConnectionState::Connected)),
+        );
+    }
+
     #[test]
     fn test_home_relay_watch_url_guard() {
         use super::{HomeRelayWatch, RelayConnectionState};
