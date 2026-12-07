@@ -1415,7 +1415,12 @@ impl RelayActor {
         if let Some(handle) = self.active_relays.remove(&url) {
             handle.stop_token.cancel();
         }
-        if self.config.my_relay.get().as_ref().map(RelayStatus::url) == Some(&url) {
+        // Removing the last relay from the map clears the home relay, and only a later net
+        // report would elect the reconnected relay again. The caller just configured this
+        // relay, so adopt it as home now; a later report can still move home elsewhere.
+        let home = self.config.my_relay.get();
+        let home_url = home.as_ref().map(RelayStatus::url);
+        if home_url.is_none() || home_url == Some(&url) {
             self.config
                 .my_relay
                 .set(url.clone(), RelayConnectionState::Connecting);
@@ -1616,10 +1621,10 @@ mod tests {
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
         ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage,
-        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, RelaySendReceiver,
-        Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        RelayConnectionOptions, RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
+        RelaySendReceiver, Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
-    use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
+    use crate::{dns::DnsResolver, endpoint::RelayStatus, metrics::SocketMetrics, test_utils};
 
     /// Abort stands in for the runtime drop that triggers this in the wild:
     /// `join_next` yields a cancelled `JoinError` either way.
@@ -1653,6 +1658,60 @@ mod tests {
         assert!(logs_contain("ActiveRelayActor cancelled"));
     }
 
+    /// After the last relay leaves the relay map, the home relay is cleared. Reconnecting a
+    /// relay with a refreshed config must restore it as home right away, not leave it a
+    /// non-home connection until some later net report elects it.
+    #[tokio::test]
+    async fn reconnect_after_removal_restores_home_relay() {
+        let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let config = Config {
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[0u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map: RelayMap::from_iter([url.clone()]),
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+        };
+        let mut actor =
+            RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
+        let (prio_inbox_addr, _prio_inbox_rx) = mpsc::channel(1);
+        let (inbox_addr, _inbox_rx) = mpsc::channel(1);
+        let (datagrams_send_queue, _datagrams_send_rx) = mpsc::channel(1);
+        let demoted = CancellationToken::new();
+        actor.active_relays.insert(
+            url.clone(),
+            ActiveRelayHandle {
+                prio_inbox_addr,
+                inbox_addr,
+                datagrams_send_queue,
+                stop_token: demoted.clone(),
+            },
+        );
+
+        // The relay left the map: no preferred relay, so no home relay.
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(actor.config.my_relay.get(), None);
+
+        actor.reconnect_relay(url.clone());
+
+        assert!(demoted.is_cancelled(), "the demoted actor must stop");
+        assert_eq!(
+            actor.config.my_relay.get(),
+            Some(RelayStatus::new(
+                url.clone(),
+                RelayConnectionState::Connecting
+            )),
+        );
+        assert!(actor.active_relays.contains_key(&url));
+        actor.close_all_active_relays().await;
+    }
+
     #[tokio::test]
     async fn no_preferred_relay_demotes_home_relay() {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
@@ -1679,6 +1738,7 @@ mod tests {
             prio_inbox_addr,
             inbox_addr,
             datagrams_send_queue,
+            stop_token: CancellationToken::new(),
         };
         actor.active_relays.insert(url.clone(), handle);
 
@@ -2373,6 +2433,7 @@ mod tests {
                     .client_config(default_provider())
                     .expect("infallible"),
                 auth_token: None,
+                min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             },
             stop_token: stop_token.clone(),
             metrics: Default::default(),
