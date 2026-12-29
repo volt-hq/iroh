@@ -952,6 +952,11 @@ pub(super) enum RelayActorMessage {
     NetworkChange {
         report: Report,
     },
+    /// Restart one active relay so it reloads the current [`RelayMap`] entry.
+    ReconnectRelay {
+        url: RelayUrl,
+        response: oneshot::Sender<()>,
+    },
     /// Trigger an immediate health check on all relay connections.
     ///
     /// Sent after a major network change to detect broken connections faster
@@ -1255,6 +1260,10 @@ impl RelayActor {
             RelayActorMessage::MaybeCloseRelaysOnRebind => {
                 self.maybe_close_relays_on_rebind().await;
             }
+            RelayActorMessage::ReconnectRelay { url, response } => {
+                self.reconnect_relay(url);
+                response.send(()).ok();
+            }
             RelayActorMessage::CheckConnectionAfterNetworkChange => {
                 self.check_connection_after_network_change().await;
             }
@@ -1402,6 +1411,23 @@ impl RelayActor {
         }
     }
 
+    fn reconnect_relay(&mut self, url: RelayUrl) {
+        if let Some(handle) = self.active_relays.remove(&url) {
+            handle.stop_token.cancel();
+        }
+        // Removing the last relay from the map clears the home relay, and only a later net
+        // report would elect the reconnected relay again. The caller just configured this
+        // relay, so adopt it as home now; a later report can still move home elsewhere.
+        let home = self.config.my_relay.get();
+        let home_url = home.as_ref().map(RelayStatus::url);
+        if home_url.is_none() || home_url == Some(&url) {
+            self.config
+                .my_relay
+                .set(url.clone(), RelayConnectionState::Connecting);
+        }
+        self.active_relay_handle(url);
+    }
+
     fn start_active_relay(&mut self, url: RelayUrl) -> ActiveRelayHandle {
         debug!(?url, "Adding relay connection");
 
@@ -1426,6 +1452,7 @@ impl RelayActor {
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(32);
         let (inbox_tx, inbox_rx) = mpsc::channel(64);
         let span = info_span!("active-relay", %url);
+        let stop_token = self.cancel_token.child_token();
         let opts = ActiveRelayActorOptions {
             url,
             prio_inbox_: prio_inbox_rx,
@@ -1433,7 +1460,7 @@ impl RelayActor {
             relay_datagrams_send: send_datagram_rx,
             relay_datagrams_recv: self.relay_datagram_recv_queue.clone(),
             connection_opts,
-            stop_token: self.cancel_token.child_token(),
+            stop_token: stop_token.clone(),
             metrics: self.config.metrics.clone(),
             my_relay: self.config.my_relay.clone(),
         };
@@ -1448,6 +1475,7 @@ impl RelayActor {
             prio_inbox_addr: prio_inbox_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
+            stop_token,
         };
         self.log_active_relay();
         handle
@@ -1558,6 +1586,7 @@ struct ActiveRelayHandle {
     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
+    stop_token: CancellationToken,
 }
 
 /// A single datagram received from a relay server.
@@ -1592,10 +1621,10 @@ mod tests {
     use super::{
         ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
         ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage,
-        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, RelaySendReceiver,
-        Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        RelayConnectionOptions, RelayConnectionState, RelayMap, RelayRecvDatagram, RelaySendItem,
+        RelaySendReceiver, Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
-    use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
+    use crate::{dns::DnsResolver, endpoint::RelayStatus, metrics::SocketMetrics, test_utils};
 
     /// Abort stands in for the runtime drop that triggers this in the wild:
     /// `join_next` yields a cancelled `JoinError` either way.
@@ -1629,6 +1658,60 @@ mod tests {
         assert!(logs_contain("ActiveRelayActor cancelled"));
     }
 
+    /// After the last relay leaves the relay map, the home relay is cleared. Reconnecting a
+    /// relay with a refreshed config must restore it as home right away, not leave it a
+    /// non-home connection until some later net report elects it.
+    #[tokio::test]
+    async fn reconnect_after_removal_restores_home_relay() {
+        let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let config = Config {
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[0u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map: RelayMap::from_iter([url.clone()]),
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+        };
+        let mut actor =
+            RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
+        let (prio_inbox_addr, _prio_inbox_rx) = mpsc::channel(1);
+        let (inbox_addr, _inbox_rx) = mpsc::channel(1);
+        let (datagrams_send_queue, _datagrams_send_rx) = mpsc::channel(1);
+        let demoted = CancellationToken::new();
+        actor.active_relays.insert(
+            url.clone(),
+            ActiveRelayHandle {
+                prio_inbox_addr,
+                inbox_addr,
+                datagrams_send_queue,
+                stop_token: demoted.clone(),
+            },
+        );
+
+        // The relay left the map: no preferred relay, so no home relay.
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(actor.config.my_relay.get(), None);
+
+        actor.reconnect_relay(url.clone());
+
+        assert!(demoted.is_cancelled(), "the demoted actor must stop");
+        assert_eq!(
+            actor.config.my_relay.get(),
+            Some(RelayStatus::new(
+                url.clone(),
+                RelayConnectionState::Connecting
+            )),
+        );
+        assert!(actor.active_relays.contains_key(&url));
+        actor.close_all_active_relays().await;
+    }
+
     #[tokio::test]
     async fn no_preferred_relay_demotes_home_relay() {
         let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
@@ -1655,6 +1738,7 @@ mod tests {
             prio_inbox_addr,
             inbox_addr,
             datagrams_send_queue,
+            stop_token: CancellationToken::new(),
         };
         actor.active_relays.insert(url.clone(), handle);
 
@@ -2313,6 +2397,75 @@ mod tests {
         // The backoff itself still runs to completion.
         let (_actor, keep_running) = backoff.await.expect("backoff task panicked");
         assert!(keep_running, "backoff should complete normally");
+    }
+
+    /// A relay reconnect cancels the old actor and starts a replacement for the same URL.
+    /// If the old actor was waiting out a dial backoff, it must exit without publishing a
+    /// status: the home relay watch only guards by URL, so a late `Connecting` write would
+    /// hide the replacement's live connection until something else republished it.
+    #[tokio::test]
+    #[traced_test]
+    async fn test_cancelled_actor_in_backoff_keeps_replacement_status() {
+        use super::{HomeRelayWatch, RelayConnectionState};
+        use crate::endpoint::RelayStatus;
+
+        tokio::time::pause();
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let my_relay = HomeRelayWatch::default();
+        my_relay.set(url.clone(), RelayConnectionState::Connecting);
+        let stop_token = CancellationToken::new();
+        let (_prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
+        let (_inbox_tx, inbox_rx) = mpsc::channel(16);
+        let (_send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
+        let (recv_datagram_tx, _recv_datagram_rx) = mpsc::channel(16);
+        let opts = ActiveRelayActorOptions {
+            url: url.clone(),
+            prio_inbox_: prio_inbox_rx,
+            inbox: inbox_rx,
+            relay_datagrams_send: send_datagram_rx,
+            relay_datagrams_recv: recv_datagram_tx,
+            connection_opts: RelayConnectionOptions {
+                secret_key: SecretKey::from_bytes(&[1u8; 32]),
+                dns_resolver: DnsResolver::new(),
+                proxy_url: None,
+                prefer_ipv6: Arc::new(AtomicBool::new(true)),
+                tls_config: CaTlsConfig::insecure_skip_verify()
+                    .client_config(default_provider())
+                    .expect("infallible"),
+                auth_token: None,
+                min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            },
+            stop_token: stop_token.clone(),
+            metrics: Default::default(),
+            my_relay: my_relay.clone(),
+        };
+        let actor = tokio::spawn(ActiveRelayActor::new(opts).run());
+
+        // The dial to an unresolvable relay fails and the actor enters its backoff.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while my_relay
+                .get()
+                .and_then(|status| status.last_error().map(|_| ()))
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("dial failure was not published");
+
+        // Reconnect: cancel the old actor, then the replacement publishes its connection.
+        stop_token.cancel();
+        my_relay.set_status(&url, RelayConnectionState::Connected);
+
+        tokio::time::timeout(Duration::from_secs(1), actor)
+            .await
+            .expect("cancelled actor kept waiting out its backoff")
+            .expect("actor task panicked");
+        assert_eq!(
+            my_relay.get(),
+            Some(RelayStatus::new(url, RelayConnectionState::Connected)),
+        );
     }
 
     #[test]
